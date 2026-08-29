@@ -1,0 +1,172 @@
+{
+  "experiment": "long_session_context_ab",
+  "generated_at": "2026-07-11T14:13:34.063295+00:00",
+  "seed": 20260711,
+  "turns": 220,
+  "tokenizer": "tiktoken:gpt-4o-mini",
+  "comparison_policy": "optimized_vs_naive_windowed_raw_history",
+  "config": {
+    "window_tokens": 100000,
+    "summary_trigger_ratio": 0.65,
+    "tool_result_max_tokens": 1200,
+    "summary_max_tokens": 900,
+    "recent_dialogue_turns": 6,
+    "long_memory_max_tokens": 450,
+    "long_memory_top_k": 3,
+    "long_memory_min_score": 0.3,
+    "output_reserve_tokens": 2048,
+    "protocol_reserve_tokens": 512
+  },
+  "baseline_raw": {
+    "cumulative_input_tokens": 538043598,
+    "first_context_overflow_turn": 5
+  },
+  "baseline_windowed": {
+    "cumulative_input_tokens": 19325091,
+    "critical_facts_retained_at_final_turn": {
+      "YR-LONG-001": false,
+      "水文": false,
+      "黄河中游多个子流域": false,
+      "2000-2020年": false,
+      "1小时时间步长": false,
+      "产流、坡面汇流和河网汇流": false,
+      "2000-2010年": false,
+      "2011-2020年": false
+    }
+  },
+  "optimized": {
+    "cumulative_input_tokens": 4857559,
+    "context_overflow_turns": [],
+    "summary_turns": [
+      135
+    ],
+    "max_checkpoint_message_count": 268,
+    "final_checkpoint_message_count": 182,
+    "critical_facts_retained_at_final_turn": {
+      "YR-LONG-001": true,
+      "水文": true,
+      "黄河中游多个子流域": true,
+      "2000-2020年": true,
+      "1小时时间步长": true,
+      "产流、坡面汇流和河网汇流": true,
+      "2000-2010年": false,
+      "2011-2020年": false
+    }
+  },
+  "reduction": {
+    "vs_windowed_baseline_pct": 74.864,
+    "vs_raw_full_history_pct": 99.0972
+  },
+  "curve": [
+    {
+      "turn": 1,
+      "baseline_raw_input_tokens": 22619,
+      "baseline_windowed_input_tokens": 22619,
+      "optimized_input_tokens": 1617,
+      "checkpoint_message_count": 2,
+      "summary_version": 0
+    },
+    {
+      "turn": 20,
+      "baseline_raw_input_tokens": 446053,
+      "baseline_windowed_input_tokens": 88982,
+      "optimized_input_tokens": 10406,
+      "checkpoint_message_count": 40,
+      "summary_version": 0
+    },
+    {
+      "turn": 40,
+      "baseline_raw_input_tokens": 889953,
+      "baseline_windowed_input_tokens": 88980,
+      "optimized_input_tokens": 19661,
+      "checkpoint_message_count": 80,
+      "summary_version": 0
+    },
+    {
+      "turn": 60,
+      "baseline_raw_input_tokens": 1333851,
+      "baseline_windowed_input_tokens": 88978,
+      "optimized_input_tokens": 28906,
+      "checkpoint_message_count": 120,
+      "summary_version": 0
+    },
+    {
+      "turn": 80,
+      "baseline_raw_input_tokens": 1777771,
+      "baseline_windowed_input_tokens": 89000,
+      "optimized_input_tokens": 38171,
+      "checkpoint_message_count": 160,
+      "summary_version": 0
+    },
+    {
+      "turn": 100,
+      "baseline_raw_input_tokens": 2221405,
+      "baseline_windowed_input_tokens": 88714,
+      "optimized_input_tokens": 47429,
+      "checkpoint_message_count": 200,
+      "summary_version": 0
+    },
+    {
+      "turn": 120,
+      "baseline_raw_input_tokens": 2659925,
+      "baseline_windowed_input_tokens": 87920,
+      "optimized_input_tokens": 56693,
+      "checkpoint_message_count": 240,
+      "summary_version": 0
+    },
+    {
+      "turn": 140,
+      "baseline_raw_input_tokens": 3098444,
+      "baseline_windowed_input_tokens": 87920,
+      "optimized_input_tokens": 5338,
+      "checkpoint_message_count": 22,
+      "summary_version": 1
+    },
+    {
+      "turn": 160,
+      "baseline_raw_input_tokens": 3536955,
+      "baseline_windowed_input_tokens": 87920,
+      "optimized_input_tokens": 5338,
+      "checkpoint_message_count": 62,
+      "summary_version": 1
+    },
+    {
+      "turn": 180,
+      "baseline_raw_input_tokens": 3975475,
+      "baseline_windowed_input_tokens": 87920,
+      "optimized_input_tokens": 5338,
+      "checkpoint_message_count": 102,
+      "summary_version": 1
+    },
+    {
+      "turn": 200,
+      "baseline_raw_input_tokens": 4413982,
+      "baseline_windowed_input_tokens": 87907,
+      "optimized_input_tokens": 5322,
+      "checkpoint_message_count": 142,
+      "summary_version": 1
+    },
+    {
+      "turn": 220,
+      "baseline_raw_input_tokens": 4852485,
+      "baseline_windowed_input_tokens": 87903,
+      "optimized_input_tokens": 5323,
+      "checkpoint_message_count": 182,
+      "summary_version": 1
+    }
+  ],
+  "acceptance": {
+    "completed_at_least_200_turns": true,
+    "optimized_no_context_overflow": true,
+    "input_token_reduction_at_least_30_pct": true,
+    "all_critical_facts_retained": false,
+    "rolling_summary_exercised": true,
+    "passed": false
+  },
+  "limitations": [
+    "Local deterministic context-layer replay; no paid LLM calls were made.",
+    "Counts input context with the project tokenizer, not provider billing metadata.",
+    "Rolling summaries are conservative deterministic summaries, not LLM-generated text.",
+    "A provider-billed production claim still requires a live paired A/B run with stream_usage enabled."
+  ]
+}
