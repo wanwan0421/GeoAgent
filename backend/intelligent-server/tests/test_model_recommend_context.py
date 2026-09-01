@@ -149,6 +149,52 @@ class GraphContextTests(unittest.TestCase):
         self.assertEqual(raised.exception.owner, "task_business_validate")
         self.assertFalse(raised.exception.retryable)
 
+
+    def test_explicit_model_selection_does_not_infer_or_overwrite_task_facts(self):
+        state = {
+            "structured_candidate": {
+                "Domain": "城市扩张",
+                "Target_object": "城市增长",
+                "Spatial_scope": "",
+                "Temporal_scope": "",
+                "Resolution_requirements": "",
+            },
+            "Task_spec": {
+                "Domain": "水文",
+                "Target_object": "径流",
+                "Spatial_scope": "",
+                "Temporal_scope": "",
+                "Resolution_requirements": "",
+            },
+            "latest_user_query": "我要使用UrbanM2M模型",
+            "messages": [],
+        }
+
+        result = task_graph.task_business_validate_node(state)
+
+        self.assertFalse(result["requires_user_input"])
+        self.assertTrue(result["model_selection_requested"])
+        self.assertEqual(result["Task_spec"], state["Task_spec"])
+
+    def test_explicit_model_selection_can_continue_with_an_empty_task_spec(self):
+        result = task_graph.task_business_validate_node({
+            "structured_candidate": {
+                "Domain": "城市扩张",
+                "Target_object": "城市增长",
+                "Spatial_scope": "",
+                "Temporal_scope": "",
+                "Resolution_requirements": "",
+            },
+            "Task_spec": {},
+            "latest_user_query": "我要使用UrbanM2M模型",
+            "messages": [],
+        })
+
+        self.assertFalse(result["requires_user_input"])
+        self.assertTrue(result["model_selection_requested"])
+        self.assertEqual(result["Task_spec"]["Domain"], "")
+        self.assertEqual(result["Task_spec"]["Target_object"], "")
+
     def test_invalid_tool_md5_is_owned_only_by_agent_tool_loop(self):
         tool_error = recommendation_graph.validate_model_detail_tool_call(
             "search_most_model",
@@ -602,6 +648,100 @@ class GraphContextTests(unittest.TestCase):
         self.assertEqual(result["Model_contract"], {})
         self.assertEqual(result["conversation_summary"]["content"], "")
         self.assertEqual(result["tool_scope_id"], result["task_hash"])
+
+
+    def test_exact_name_uses_latest_user_query_and_skips_hybrid_search(self):
+        rows = [{
+            "id": "model-1",
+            "name": "SWAT-CUP",
+            "md5": "swat-cup-md5",
+            "description": "calibration model",
+        }]
+
+        class FakeCollection:
+            def find(self, *_):
+                return rows
+
+        embedding_calls = []
+        with patch.object(
+            recommendation_graph.tools,
+            "get_db",
+            return_value={"modelResource": FakeCollection()},
+        ), patch.object(
+            recommendation_graph.tools.client.embeddings,
+            "create",
+            side_effect=lambda **kwargs: embedding_calls.append(kwargs),
+        ), patch.object(
+            recommendation_graph.tools,
+            "_milvus_hybrid_search",
+            side_effect=AssertionError("exact name must not run hybrid search"),
+        ):
+            result = recommendation_graph.tools.search_relevant_models.func(
+                user_query_text="rewritten task text without a model name",
+                state={"latest_user_query": "请使用ＳＷＡＴ－ＣＵＰ进行率定"},
+            )
+
+        self.assertEqual(result["match_mode"], "exact_name")
+        self.assertEqual(result["query"], "请使用ＳＷＡＴ－ＣＵＰ进行率定")
+        self.assertEqual(result["models"][0]["modelMd5"], "swat-cup-md5")
+        self.assertFalse(embedding_calls)
+
+    def test_llm_retrieval_text_cannot_trigger_exact_name_shortcut(self):
+        rows = [{
+            "id": "model-1",
+            "name": "SWAT-CUP",
+            "md5": "swat-cup-md5",
+            "description": "calibration model",
+        }]
+
+        class FakeCollection:
+            def find(self, *_):
+                return rows
+
+        embedding_calls = []
+        hybrid_calls = []
+
+        def fake_embedding_create(**kwargs):
+            embedding_calls.append(kwargs)
+            return type(
+                "EmbeddingResponse",
+                (),
+                {"data": [type("Embedding", (), {"embedding": [0.1, 0.2]})()]},
+            )()
+
+        def fake_hybrid_search(query_text, query_vector, top_k):
+            hybrid_calls.append((query_text, query_vector, top_k))
+            return [{
+                "modelMd5": "semantic-result",
+                "modelName": "Semantic model",
+                "score": 0.8,
+                "rank": 1,
+            }]
+
+        with patch.object(
+            recommendation_graph.tools,
+            "get_db",
+            return_value={"modelResource": FakeCollection()},
+        ), patch.object(
+            recommendation_graph.tools.client.embeddings,
+            "create",
+            side_effect=fake_embedding_create,
+        ), patch.object(
+            recommendation_graph.tools,
+            "record_embedding_response",
+        ), patch.object(
+            recommendation_graph.tools,
+            "_milvus_hybrid_search",
+            side_effect=fake_hybrid_search,
+        ):
+            result = recommendation_graph.tools.search_relevant_models.func(
+                user_query_text="use SWAT-CUP for runoff",
+                state={"latest_user_query": "请模拟黄河流域径流"},
+            )
+
+        self.assertNotIn("match_mode", result)
+        self.assertEqual(embedding_calls[0]["input"], "use SWAT-CUP for runoff")
+        self.assertEqual(hybrid_calls[0][0], "use SWAT-CUP for runoff")
 
 
 if __name__ == "__main__":

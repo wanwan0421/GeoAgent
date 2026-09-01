@@ -1,6 +1,7 @@
 import os
 import logging
 import re
+import unicodedata
 from typing import List, Dict, Any, Optional, Annotated
 from pathlib import Path
 from langchain.tools import tool
@@ -12,7 +13,6 @@ import httpx
 from dotenv import load_dotenv
 from langgraph.prebuilt import InjectedState
 from openai import OpenAI
-from rapidfuzz import fuzz
 from ..prompt_cache import get_tool_manifest, stable_tool_order
 from ..usage import record_embedding_error, record_embedding_response
 
@@ -85,8 +85,6 @@ MILVUS_COLLECTION = os.getenv("MILVUS_COLLECTION")
 
 DEFAULT_SEMANTIC_WEIGHT = _float_env("MODEL_SEARCH_SEMANTIC_WEIGHT", 0.7)
 DEFAULT_KEYWORD_WEIGHT = _float_env("MODEL_SEARCH_KEYWORD_WEIGHT", 0.3)
-CATALOG_NAME_FUZZY_THRESHOLD = _float_env("CATALOG_NAME_FUZZY_THRESHOLD", 85.0)
-CATALOG_NAME_MIN_FUZZY_LEN = 3
 
 # MongoDB连接池
 _db_client = None
@@ -169,13 +167,18 @@ def _safe_hit_value(hit: Any, field_name: str) -> Any:
     return getattr(hit, field_name, None)
 
 def _make_weighted_ranker(semantic_weight: float = 0.65, keyword_weight: float = 0.35):
-    """创建一个 WeightedRanker，兼容不同版本的 pymilvus"""
+    """
+    创建一个 WeightedRanker，兼容不同版本的 pymilvus
+    """
     try:
         return WeightedRanker(semantic_weight, keyword_weight)
     except TypeError:
         return WeightedRanker([semantic_weight, keyword_weight])
 
 def _extract_hybrid_hits(search_result: Any) -> List[Any]:
+    """
+    从 Milvus 的搜索结果中提取命中项，兼容不同版本的 pymilvus
+    """
     candidates: List[Any] = []
 
     if isinstance(search_result, dict):
@@ -231,14 +234,16 @@ def _milvus_vector_search(query_vector: List[float], top_k: int) -> List[Dict[st
     return vector_results
 
 def _milvus_hybrid_search(query_text: str, query_vector: List[float], top_k: int) -> List[Dict[str, Any]]:
-    """在 Milvus 中执行语义 + 关键词混合检索，并返回格式化结果"""
+    """
+    在 Milvus 中执行语义 + 关键词混合检索，并返回格式化结果
+    """
     try:
         collection = get_milvus_collection()
         if not _collection_has_sparse_field(collection):
-            logger.info("Milvus collection does not have sparse field; using vector-only search")
+            logger.info("向量集合不包含 'sparse' 字段，降级为向量搜索")
             return _milvus_vector_search(query_vector, top_k)
 
-        search_limit = max(top_k * 5, 50)
+        search_limit = top_k
         semantic_request = AnnSearchRequest(
             data=[query_vector],
             anns_field="embedding",
@@ -259,11 +264,6 @@ def _milvus_hybrid_search(query_text: str, query_vector: List[float], top_k: int
             ),
             limit=top_k,
             output_fields=["modelId", "modelMd5", "modelName", "modelDescription", "embeddingSource"],
-        )
-        logger.info(
-            "Milvus hybrid search weights semantic=%s keyword=%s",
-            DEFAULT_SEMANTIC_WEIGHT,
-            DEFAULT_KEYWORD_WEIGHT,
         )
 
         hits = _extract_hybrid_hits(results)
@@ -333,30 +333,32 @@ def _model_alias_values(model: Dict[str, Any]) -> List[Any]:
     return values
 
 
-def _catalog_name_match_score(query_text: str, name_value: Any) -> float:
-    """对单个候选名计算与 query 的相似度。
-
-    短名（< CATALOG_NAME_MIN_FUZZY_LEN）退化为精确子串包含；其中 ASCII 短名
-    额外要求"词边界"，避免单字模型名（如 "E"）误命中嵌在其它单词里的字符
-    （如 "SEIMS" 中的 E）。长名走 partial_ratio，名字基本完整出现在 query
-    里就会接近 100。低于阈值返回 0，由调用方过滤。
-    """
-    name = str(name_value or "").strip()
-    query = str(query_text or "").strip()
-    if not name or not query:
-        return 0.0
-
-    if len(name) < CATALOG_NAME_MIN_FUZZY_LEN:
-        if name.isascii():
-            pattern = r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])"
-            return 100.0 if re.search(pattern, query) else 0.0
-        return 100.0 if name in query else 0.0
-
-    score = float(fuzz.partial_ratio(name, query))
-    return score if score >= CATALOG_NAME_FUZZY_THRESHOLD else 0.0
+def _normalize_catalog_name(value: Any) -> str:
+    """规范化名称以容忍大小写、全角字符和名称分隔符的书写差异。"""
+    normalized = unicodedata.normalize("NFKC", str(value or "")).casefold().strip()
+    if not normalized:
+        return ""
+    return " ".join(
+        "".join(char if char.isalnum() else " " for char in normalized).split()
+    )
 
 
-def _mongo_model_name_search(query_text: str, top_k: int) -> List[Dict[str, Any]]:
+def _contains_complete_catalog_name(query_text: str, name_value: Any) -> bool:
+    """仅确认原始用户输入中完整出现的模型名或别名，不做近似匹配。"""
+    query = _normalize_catalog_name(query_text)
+    name = _normalize_catalog_name(name_value)
+    if not query or not name:
+        return False
+
+    # ASCII 名称需要词边界，避免别名 "E" 命中 "SEIMS" 等更长单词。
+    if name.isascii():
+        pattern = r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])"
+        return bool(re.search(pattern, query))
+    return name in query
+
+
+def _mongo_exact_model_name_search(query_text: str, top_k: int) -> List[Dict[str, Any]]:
+    """基于原始用户输入查找完整出现的模型名或别名。"""
     collection = get_db()["modelResource"]
     projection = {
         "id": 1,
@@ -369,24 +371,19 @@ def _mongo_model_name_search(query_text: str, top_k: int) -> List[Dict[str, Any]
         "aliases": 1,
         "alias": 1,
     }
-    scored_rows: List[tuple] = []
+    matched_rows: List[Dict[str, Any]] = []
     for model in collection.find({}, projection):
-        best_score = 0.0
-        for alias in _model_alias_values(model):
-            score = _catalog_name_match_score(query_text, alias)
-            if score > best_score:
-                best_score = score
-        if best_score > 0:
-            scored_rows.append((best_score, model))
+        if any(
+            _contains_complete_catalog_name(query_text, alias)
+            for alias in _model_alias_values(model)
+        ):
+            matched_rows.append(model)
 
-    scored_rows.sort(
-        key=lambda item: (-item[0], -len(str(item[1].get("name") or "")))
-    )
+    matched_rows.sort(key=lambda model: -len(str(model.get("name") or "")))
     return [
-        _format_model_hit(model, rank, score, "mongo_catalog_name")
-        for rank, (score, model) in enumerate(scored_rows[:top_k], start=1)
+        _format_model_hit(model, rank, 1.0, "mongo_catalog_exact_name")
+        for rank, model in enumerate(matched_rows[:top_k], start=1)
     ]
-
 
 @tool
 def search_relevant_models(
@@ -402,10 +399,10 @@ def search_relevant_models(
     返回：
         包含相关模型详细信息的字典
     """
-    if not user_query_text or not str(user_query_text).strip():
-        user_query_text = _latest_user_query_from_state(state)
+    latest_user_query = _latest_user_query_from_state(state)
+    retrieval_query = str(user_query_text or "").strip() or latest_user_query
 
-    if not user_query_text:
+    if not retrieval_query:
         return {
             "status": "invalid_request",
             "code": "MISSING_TOOL_ARGUMENT",
@@ -413,22 +410,26 @@ def search_relevant_models(
             "message": "缺少 user_query_text，且无法从状态注入中推断。",
         }
 
-    catalog_name_results = _mongo_model_name_search(user_query_text, top_k)
-    if catalog_name_results:
+    # 名称直达只使用状态中的原始用户输入，不能由 LLM 组织的检索文本触发。
+    exact_name_results = (
+        _mongo_exact_model_name_search(latest_user_query, top_k)
+        if latest_user_query else []
+    )
+    if exact_name_results:
         return {
             "status": "success",
-            "count": len(catalog_name_results),
-            "query": user_query_text,
+            "count": len(exact_name_results),
+            "query": latest_user_query,
             "top_k": top_k,
-            "match_mode": "catalog_name",
-            "models": catalog_name_results,
+            "match_mode": "exact_name",
+            "models": exact_name_results,
             "message": "",
         }
 
     try:
         embedding_response = client.embeddings.create(
             model="gemini-embedding-001",
-            input=user_query_text,
+            input=retrieval_query,
         )
     except Exception:
         record_embedding_error("gemini-embedding-001")
@@ -436,7 +437,7 @@ def search_relevant_models(
     record_embedding_response(embedding_response, "gemini-embedding-001")
     query_vector = embedding_response.data[0].embedding
 
-    result = _milvus_hybrid_search(user_query_text, query_vector, top_k)
+    result = _milvus_hybrid_search(retrieval_query, query_vector, top_k)
     if not result:
         return {
             "status": "no_candidates",
@@ -450,7 +451,7 @@ def search_relevant_models(
     return {
         "status": "success",
         "count": len(result),
-        "query": user_query_text,
+        "query": retrieval_query,
         "top_k": top_k,
         "models": result,
     }
@@ -533,10 +534,11 @@ def search_most_model(
 # ============================================================================
 
 search_relevant_models.description = """
-从真实的地理空间模型目录中检索候选模型。
+从真实的地理空间模型目录中检索候选模型。工具会先基于状态中的原始 latest_user_query
+确认完整出现的模型名或别名；命中时以 match_mode=exact_name 直接返回，不执行混合检索。
 当前调用范围内没有候选列表时，应先调用本工具。
 参数：
-    user_query_text：当前用户需求，或根据 Task_spec 整理出的简洁检索文本。
+    user_query_text：当前用户需求，或根据 Task_spec 整理出的简洁检索文本；仅用于未命名命中时的混合检索。
     top_k：需要返回的候选模型数量。
 返回：
     status、query、top_k、count，以及包含 modelMd5、modelName、modelDescription、score、rank 的 models。

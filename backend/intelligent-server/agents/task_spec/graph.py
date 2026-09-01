@@ -1,6 +1,7 @@
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..planning_common import (
@@ -9,11 +10,11 @@ from ..planning_common import (
     create_context_manager,
     get_latest_user_query,
     issue_payloads,
+    is_explicit_model_selection_request,
     repair_prompt,
     scoped_tool_results_envelope,
     texts_related,
 )
-from ..store import Store
 from ..structured_output import (
     StageExecutionError,
     ValidationIssue,
@@ -42,29 +43,6 @@ class TaskSpecEnvelope(BaseModel):
     Task_spec: TaskSpec
 
 
-def _persist_task_memory(
-    user_id: Optional[str],
-    task_spec: Dict[str, Any],
-    latest_query: str,
-) -> None:
-    if not user_id or not task_spec or not any(
-        str(value or "").strip() for value in task_spec.values()
-    ):
-        return
-    try:
-        summary_parts = [f"问题={latest_query}"] if latest_query else []
-        if task_spec.get("Domain"):
-            summary_parts.append(f"领域={task_spec['Domain']}")
-        if task_spec.get("Target_object"):
-            summary_parts.append(f"目标对象={task_spec['Target_object']}")
-        Store().add_task_memory(
-            user_id,
-            " | ".join(summary_parts) if summary_parts else "任务记忆",
-            task_spec,
-        )
-    except Exception:
-        # 长期记忆是旁路能力，失败不影响本轮任务规范。
-        pass
 
 
 def _task_success_update(
@@ -74,7 +52,6 @@ def _task_success_update(
     latest_query = state.get("latest_user_query") or get_latest_user_query(
         state.get("messages", [])
     )
-    _persist_task_memory(state.get("user_id"), task_spec, latest_query)
     ctx_mgr = create_context_manager()
     new_task_hash = build_task_hash(task_spec)
     old_task_hash = str(state.get("task_hash") or "")
@@ -84,6 +61,7 @@ def _task_success_update(
         "schema_issues": [],
         "business_issues": [],
         "requires_user_input": False,
+        "model_selection_requested": is_explicit_model_selection_request(latest_query),
         "latest_user_query": latest_query,
         "task_hash": new_task_hash,
         "tool_scope_id": new_task_hash,
@@ -115,6 +93,7 @@ def task_generate_node(state: TaskSpecState) -> Dict[str, Any]:
         所有字段都必须出现且必须是字符串；未指定的时空范围和分辨率使用空字符串。
         已有任务规范中的字段只有在用户明确修改时才能变化，不得编造用户未提供的事实。
     """
+    base_system_prompt += "\n        当用户只是明确选择模型名称时，这只表示模型选择意图；不得根据模型名称推断或修改任务的领域、目标对象、时空范围或分辨率。"
     ctx_mgr = create_context_manager()
     latest_query = state.get("latest_user_query") or get_latest_user_query(
         state.get("messages", [])
@@ -181,7 +160,6 @@ _TASK_FIELD_LABELS = {
     "Resolution_requirements": ("resolution", "分辨率", "尺度"),
 }
 
-
 def _input_contains_required_fact(state: TaskSpecState, field: str) -> bool:
     query = str(
         state.get("latest_user_query")
@@ -209,6 +187,7 @@ def task_business_validate_node(state: TaskSpecState) -> Dict[str, Any]:
         or get_latest_user_query(state.get("messages") or [])
         or ""
     ).lower()
+    model_selection_requested = is_explicit_model_selection_request(latest_query)
     drift_issues: list[ValidationIssue] = []
     for field in (
         "Domain",
@@ -224,6 +203,9 @@ def task_business_validate_node(state: TaskSpecState) -> Dict[str, Any]:
         if not generated and previous and _field_clear_requested(field, latest_query):
             continue
         if generated and texts_related(generated, latest_query):
+            continue
+        if model_selection_requested:
+            candidate[field] = previous
             continue
         drift_issues.append(ValidationIssue(
             code="TASK_FACT_DRIFT" if previous else "TASK_FACT_UNGROUNDED",
@@ -242,7 +224,7 @@ def task_business_validate_node(state: TaskSpecState) -> Dict[str, Any]:
     if drift_issues:
         raise StageExecutionError(
             code="TASK_SPEC_BUSINESS_INVALID",
-            message="任务规范在未经用户明确修改时改变了权威事实",
+            message="请明确说明需要修改的任务信息，系统不会根据未说明的内容改变任务范围。",
             category="business",
             owner="task_business_validate",
             retryable=False,
@@ -256,6 +238,8 @@ def task_business_validate_node(state: TaskSpecState) -> Dict[str, Any]:
         if not str(candidate.get(field) or "").strip()
     ]
     if missing:
+        if model_selection_requested:
+            return _task_success_update(state, candidate)
         facts_lost = [
             field
             for field in missing
@@ -304,11 +288,33 @@ def task_business_validate_node(state: TaskSpecState) -> Dict[str, Any]:
     return _task_success_update(state, candidate)
 
 
+def task_wait_for_input_node(state: TaskSpecState) -> Dict[str, Any]:
+    """缺少必要业务信息时暂停，等待用户补充后再恢复。"""
+    interrupt(
+        {
+            "status": "waiting_for_input",
+            "code": "MISSING_BUSINESS_INPUT",
+            "issues": list(state.get("business_issues") or []),
+        }
+    )
+    return {}
+
+
+def route_task_business_validation(state: TaskSpecState) -> str:
+    return "task_wait_for_input_node" if state.get("requires_user_input") else END
+
+
 task_spec_builder = StateGraph(TaskSpecState)
 task_spec_builder.add_node("task_generate_node", task_generate_node)
 task_spec_builder.add_node("task_business_validate_node", task_business_validate_node)
+task_spec_builder.add_node("task_wait_for_input_node", task_wait_for_input_node)
 task_spec_builder.add_edge(START, "task_generate_node")
 task_spec_builder.add_edge("task_generate_node", "task_business_validate_node")
-task_spec_builder.add_edge("task_business_validate_node", END)
+task_spec_builder.add_conditional_edges(
+    "task_business_validate_node",
+    route_task_business_validation,
+    {"task_wait_for_input_node": "task_wait_for_input_node", END: END},
+)
+task_spec_builder.add_edge("task_wait_for_input_node", END)
 
 task_spec_agent = task_spec_builder.compile()

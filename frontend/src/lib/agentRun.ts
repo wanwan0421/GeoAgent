@@ -295,14 +295,14 @@ export function useAgentRun(sessionId: string | null) {
     });
   }, []);
 
-  const refresh = React.useCallback(async () => {
-    if (!sessionId) {
+  const refresh = React.useCallback(async (targetSessionId = sessionId) => {
+    if (!targetSessionId) {
       runIdRef.current = null;
       statusRef.current = "idle";
       setView(initialView);
       return null;
     }
-    const sessionResponse = await fetch(`${BACK_URL}/chat/sessions/${sessionId}`, { credentials: "include" });
+    const sessionResponse = await fetch(`${BACK_URL}/chat/sessions/${targetSessionId}`, { credentials: "include" });
     const sessionBody = await sessionResponse.json();
     const session = sessionBody?.data;
     if (!session?.activeRunId) {
@@ -312,7 +312,7 @@ export function useAgentRun(sessionId: string | null) {
       return session;
     }
     const runResponse = await fetch(
-      `${BACK_URL}/chat/sessions/${sessionId}/runs/${session.activeRunId}`,
+      `${BACK_URL}/chat/sessions/${targetSessionId}/runs/${session.activeRunId}`,
       { credentials: "include" },
     );
     if (runResponse.ok) {
@@ -336,13 +336,14 @@ export function useAgentRun(sessionId: string | null) {
   const subscribe = React.useCallback(async (
     runId: string,
     onEvent?: (event: AgentRunEvent) => void | Promise<void>,
+    targetSessionId = sessionId,
   ) => {
-    if (!sessionId) throw new Error("Session is required");
+    if (!targetSessionId) throw new Error("Session is required");
     subscriptionRef.current?.abort();
     const controller = new AbortController();
     subscriptionRef.current = controller;
     try {
-      await subscribeRunEvents(sessionId, runId, async (event) => {
+      await subscribeRunEvents(targetSessionId, runId, async (event) => {
         accept(event);
         await onEvent?.(event);
       }, controller.signal);
@@ -354,9 +355,10 @@ export function useAgentRun(sessionId: string | null) {
   const start = React.useCallback(async (
     query: string,
     onEvent?: (event: AgentRunEvent) => void | Promise<void>,
+    targetSessionId = sessionId,
   ) => {
-    if (!sessionId) throw new Error("Session is required");
-    const result = await postJson(`${BACK_URL}/chat/sessions/${sessionId}/runs`, { query });
+    if (!targetSessionId) throw new Error("Session is required");
+    const result = await postJson(`${BACK_URL}/chat/sessions/${targetSessionId}/runs`, { query });
     const runId = String(result?.run?._id || "");
     if (!runId) throw new Error("AgentRun start response did not include a run id");
     resetCursor(runId);
@@ -370,8 +372,8 @@ export function useAgentRun(sessionId: string | null) {
       usage: null,
       error: null,
     });
-    await subscribe(runId, onEvent);
-    await refresh();
+    await subscribe(runId, onEvent, targetSessionId);
+    await refresh(targetSessionId);
   }, [refresh, sessionId, subscribe]);
 
   const stream = React.useCallback(async (
@@ -393,6 +395,7 @@ export function useAgentRun(sessionId: string | null) {
         if (disposed) return;
         const runId = runIdRef.current;
         if (!runId || !["pending", "running"].includes(statusRef.current)) return;
+        if (subscriptionRef.current) return;
         await subscribe(runId);
         if (!disposed) await refresh();
       })

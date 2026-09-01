@@ -10,7 +10,7 @@ import math
 from langchain.messages import AIMessage, AnyMessage, HumanMessage
 
 from .prompt_cache import build_cached_messages, get_tokenizer, get_tool_manifest
-from .store import Store
+from .store import UserPreferenceStore
 
 
 @dataclass(frozen=True)
@@ -20,9 +20,7 @@ class ContextConfig:
     tool_result_max_tokens: int
     summary_max_tokens: int
     recent_dialogue_turns: int
-    long_memory_max_tokens: int
-    long_memory_top_k: int
-    long_memory_min_score: float
+    user_preference_max_tokens: int
     output_reserve_tokens: int
     protocol_reserve_tokens: int
 
@@ -37,12 +35,8 @@ class ContextConfig:
             raise ValueError("CONTEXT_SUMMARY_MAX_TOKENS must be at least 128")
         if self.recent_dialogue_turns < 1:
             raise ValueError("CONTEXT_RECENT_DIALOGUE_TURNS must be positive")
-        if not 1 <= self.long_memory_top_k <= 3:
-            raise ValueError("CONTEXT_LONG_MEMORY_TOP_K must be between 1 and 3")
-        if self.long_memory_max_tokens < 64:
-            raise ValueError("CONTEXT_LONG_MEMORY_MAX_TOKENS must be at least 64")
-        if self.long_memory_min_score < 0:
-            raise ValueError("CONTEXT_LONG_MEMORY_MIN_SCORE cannot be negative")
+        if self.user_preference_max_tokens < 32:
+            raise ValueError("CONTEXT_USER_PREFERENCE_MAX_TOKENS must be at least 32")
         reserved = self.output_reserve_tokens + self.protocol_reserve_tokens
         if reserved >= self.window_tokens:
             raise ValueError("Context output/protocol reserves must be smaller than the window")
@@ -58,12 +52,12 @@ class ContextManager:
         self.config = config
         self.model = model
         self.enc = get_tokenizer(model)
-        self._store: Optional[Store] = None
+        self._store: Optional[UserPreferenceStore] = None
 
     @property
-    def store(self) -> Store:
+    def store(self) -> UserPreferenceStore:
         if self._store is None:
-            self._store = Store()
+            self._store = UserPreferenceStore()
         return self._store
 
     def _count_tokens(self, text: str) -> int:
@@ -444,89 +438,49 @@ class ContextManager:
             "model_contract": self._contract_projection(model_contract),
         }
 
-    def _effective_memory_hits(self, memories: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        effective = []
-        for item in memories or []:
-            if not isinstance(item, dict):
-                continue
-            try:
-                score = float(item.get("score") or 0)
-            except (TypeError, ValueError):
-                score = 0.0
-            if score >= self.config.long_memory_min_score:
-                effective.append(item)
-        return sorted(effective, key=lambda item: float(item.get("score") or 0), reverse=True)
-
-    def _compact_memory_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
-        allowed = ("id", "memory_id", "summary", "reason", "model_name", "model_md5", "task_spec", "preferences", "score", "retrieval")
+    def _compact_preference_group(self, preferences: Dict[str, Any]) -> Dict[str, Any]:
         compact: Dict[str, Any] = {}
-        for field in allowed:
-            value = item.get(field)
-            if value in (None, "", [], {}):
+        for key, value in (preferences or {}).items():
+            if value in (None, ""):
                 continue
-            if isinstance(value, str):
-                compact[field] = self.truncate_text(value, 100)
-            elif isinstance(value, dict):
-                compact[field] = {
-                    key: self.truncate_text(str(child), 40)
-                    for key, child in list(value.items())[:12]
-                    if child not in (None, "")
-                }
-            else:
-                compact[field] = value
+            compact[str(key)] = (
+                self.truncate_text(value, 80) if isinstance(value, str) else value
+            )
         return compact
 
-    # 构建长期记忆上下文，包括用户快照、任务记忆和模型记忆，并根据配置的最大tokens数进行裁剪。
-    def build_long_memory_context(
-        self,
-        user_id: Optional[str],
-        user_query: str,
-        include_task_memory: bool,
-        include_model_memory: bool,
-    ) -> Dict[str, Any]:
-        context: Dict[str, Any] = {"user_snapshot": {}, "task_memory": [], "model_memory": [], "skipped": []}
+    def build_user_preference_context(self, user_id: Optional[str]) -> Dict[str, Any]:
+        context: Dict[str, Any] = {
+            "interaction": {},
+            "workflow": {},
+            "skipped": [],
+        }
         if not user_id:
             context["skipped"].append("no_user_id")
             return context
         try:
-            context["user_snapshot"] = self._compact_memory_item(self.store.retrieve_user_snapshot(user_id, user_query) or {})
+            preferences = self.store.get_user_preferences(user_id)
         except Exception as exc:
-            context["skipped"].append(f"user_snapshot_error:{type(exc).__name__}")
-        tagged: List[Tuple[str, Dict[str, Any]]] = []
-        for kind, enabled, loader in (
-            ("task_memory", include_task_memory, self.store.retrieve_task_memory),
-            ("model_memory", include_model_memory, self.store.retrieve_model_memory),
-        ):
-            if not enabled:
-                context["skipped"].append(f"{kind}_not_requested")
-                continue
-            try:
-                hits = loader(user_id, user_query, limit=self.config.long_memory_top_k) or []
-                tagged.extend((kind, hit) for hit in self._effective_memory_hits(hits))
-            except Exception as exc:
-                context["skipped"].append(f"{kind}_error:{type(exc).__name__}")
-        tagged.sort(key=lambda item: float(item[1].get("score") or 0), reverse=True)
-        for kind, item in tagged[: self.config.long_memory_top_k]:
-            context[kind].append(self._compact_memory_item(item))
-        while self.count_tokens(context) > self.config.long_memory_max_tokens:
-            candidates = [kind for kind in ("task_memory", "model_memory") if context[kind]]
-            if candidates:
-                lowest = min(candidates, key=lambda kind: float(context[kind][-1].get("score") or 0))
-                context[lowest].pop()
-                context["skipped"].append("long_memory_budget_exceeded")
-            elif context["user_snapshot"]:
-                context["user_snapshot"] = {}
-                context["skipped"].append("user_snapshot_budget_exceeded")
-            else:
+            context["skipped"].append(f"user_preferences_error:{type(exc).__name__}")
+            return context
+
+        context["interaction"] = self._compact_preference_group(
+            preferences.get("interaction") or {}
+        )
+        context["workflow"] = self._compact_preference_group(
+            preferences.get("workflow") or {}
+        )
+        while self.count_tokens(context) > self.config.user_preference_max_tokens:
+            removable = [
+                group for group in ("workflow", "interaction") if context[group]
+            ]
+            if not removable:
                 break
+            group = removable[0]
+            key = next(reversed(context[group]))
+            context[group].pop(key)
+            context["skipped"].append("user_preferences_budget_exceeded")
         return context
 
-    # 构建一个包含结构化事实、活动证据、对话上下文、摘要上下文和长期记忆上下文的上下文包。
-    # 权威事实:贯穿整个生命周期的任务规范、已确认模型和模型契约。
-    # 当前工具检索证据:保留当前活动范围的工具结果投影，包括检索状态、候选模型、参考ID和错误信息。
-    # 对话上下文:保留最近的用户和AI的历史对话轮次
-    # 摘要上下文:保留旧对话的滚动摘要
-    # 长期记忆上下文:保留与当前用户和查询相关的长期记忆
     def build_context_bundle_from_state(
         self,
         state: Dict[str, Any],
@@ -534,8 +488,7 @@ class ContextManager:
         recommended_model: Optional[Dict[str, Any]] = None,
         model_contract: Optional[Dict[str, Any]] = None,
         scope_id: str = "",
-        include_task_memory: bool = False,
-        include_model_memory: bool = False,
+        include_user_preferences: bool = False,
     ) -> Dict[str, Any]:
         # 识别当前任务scope
         effective = self.resolve_effective_state(
@@ -562,15 +515,14 @@ class ContextManager:
         if summary.get("content"):
             turns = self.dialogue_turns(dialogue)
             dialogue = [message for turn in turns[-self.config.recent_dialogue_turns :] for message in turn]
-        long_memory = (
-            self.build_long_memory_context(
-                state.get("user_id"),
-                str(state.get("latest_user_query") or (self._message_text(latest) if latest else "")),
-                include_task_memory,
-                include_model_memory,
-            )
-            if include_task_memory or include_model_memory
-            else {"user_snapshot": {}, "task_memory": [], "model_memory": [], "skipped": ["long_memory_not_requested"]}
+        user_preferences = (
+            self.build_user_preference_context(state.get("user_id"))
+            if include_user_preferences
+            else {
+                "interaction": {},
+                "workflow": {},
+                "skipped": ["user_preferences_not_requested"],
+            }
         )
         bundle = {
             "structured_facts": self.build_structured_facts(
@@ -586,7 +538,7 @@ class ContextManager:
             },
             "dialogue_context": self._dialogue_projection(dialogue),
             "summary_context": summary,
-            "long_memory_context": long_memory,
+            "user_preference_context": user_preferences,
             "metadata": {
                 "scope_id": effective["scope_id"],
                 "excluded": effective["excluded"],
@@ -617,7 +569,7 @@ class ContextManager:
             "active_evidence": "当前检索证据",
             "dialogue_context": "历史真实对话",
             "summary_context": "旧对话滚动摘要",
-            "long_memory_context": "长期记忆参考",
+            "user_preference_context": "用户行为偏好",
         }
         parts = []
         for section in sections:
@@ -634,8 +586,7 @@ class ContextManager:
         base_system_prompt: str,
         sections: Sequence[str],
         tool_definitions: Optional[Sequence[Any]] = None,
-        include_task_memory: bool = False,
-        include_model_memory: bool = False,
+        include_user_preferences: bool = False,
         prompt_name: str = "agent",
         prompt_version: str = "v1",
     ) -> Tuple[Dict[str, Any], List[AnyMessage], Dict[str, Any]]:
@@ -643,8 +594,7 @@ class ContextManager:
         # 构建上下文包
         bundle = self.build_context_bundle_from_state(
             state,
-            include_task_memory=include_task_memory,
-            include_model_memory=include_model_memory,
+            include_user_preferences=include_user_preferences,
         )
         budget = self.input_budget(tool_definitions)
         latest = self.latest_user_message(state.get("messages", []) or [])
@@ -672,9 +622,13 @@ class ContextManager:
             if dialogue:
                 dialogue.pop(0)
                 continue
-            long_memory = bundle.get("long_memory_context") or {}
-            if long_memory.get("task_memory") or long_memory.get("model_memory") or long_memory.get("user_snapshot"):
-                bundle["long_memory_context"] = {"user_snapshot": {}, "task_memory": [], "model_memory": [], "skipped": ["prompt_budget_exceeded"]}
+            user_preferences = bundle.get("user_preference_context") or {}
+            if user_preferences.get("interaction") or user_preferences.get("workflow"):
+                bundle["user_preference_context"] = {
+                    "interaction": {},
+                    "workflow": {},
+                    "skipped": ["prompt_budget_exceeded"],
+                }
                 continue
             summary = bundle.get("summary_context") or {}
             if summary.get("content"):

@@ -489,7 +489,7 @@ export default function DecisionWorkbench() {
         if (payload.type === "error") {
           dispatch({ type: "agent_error", statusText: payload.data?.message || "Agent 执行失败，请重试" });
         }
-      });
+      }, currentSessionId);
     } catch (error) {
       console.error("Workbench AgentRun stream failed", error);
       dispatch({ type: "agent_error", statusText: "Agent 连接中断" });
@@ -892,7 +892,6 @@ function FlowInspector({
     <aside className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-blue-100 bg-white shadow-lg shadow-blue-950/8">
       <div className="flex items-center justify-between gap-3 border-b border-blue-100 bg-linear-to-r from-blue-50 to-sky-50 px-4 py-3">
         <div className="min-w-0">
-          <p className="text-xs font-semibold uppercase tracking-[0.16em] text-blue-700">配置</p>
           <h2 className="truncate text-base font-semibold text-slate-950">{meta.label}</h2>
         </div>
         <button
@@ -960,11 +959,6 @@ function GoalPanel({
           updatePlan((current) => ({ ...current, goal: { ...current.goal, timeHorizon: value } }))
         }
       />
-      <MiniList
-        title="判断标准"
-        values={plan.goal.successCriteria}
-        empty="运行完成后查看地图和输出文件"
-      />
     </div>
   );
 }
@@ -978,12 +972,6 @@ function ModelPanel({
     <div className="space-y-3">
       <ReadOnlyField label="推荐模型" value={plan.model.recommendedName || "等待 Agent 推荐"} />
       <ReadOnlyField label="模型说明" value={plan.model.description || "暂无模型说明"} multiline />
-
-      <MiniList
-        title="备选模型"
-        values={plan.model.alternatives.map((item) => item.description ? `${item.name}：${item.description}` : item.name)}
-        empty="暂无备选模型"
-      />
     </div>
   );
 }
@@ -1134,14 +1122,6 @@ function ParameterPanel({
           />
         ))
       )}
-      <TextAreaField
-        label="备注"
-        value={plan.parameters.notes}
-        rows={3}
-        onChange={(value) =>
-          updatePlan((current) => ({ ...current, parameters: { ...current.parameters, notes: value } }))
-        }
-      />
     </div>
   );
 }

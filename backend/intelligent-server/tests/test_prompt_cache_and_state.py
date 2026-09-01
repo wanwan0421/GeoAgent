@@ -78,5 +78,28 @@ class AgentRunStateTests(unittest.TestCase):
         self.assertNotIn("event_seq", state)
 
 
+    def test_new_requests_get_new_run_ids_and_keep_the_session_scope(self):
+        first = new_agent_run_state(
+            session_id="session-1",
+            user_id="user-1",
+            input_snapshot={"query": "first request"},
+            session_snapshot={"revision": 4, "task_spec": {"Domain": "hydrology"}},
+            config_snapshot={"tool_manifest_hash": "sha256:test"},
+        )
+        second = new_agent_run_state(
+            session_id="session-1",
+            user_id="user-1",
+            input_snapshot={"query": "second request"},
+            session_snapshot={"revision": 5, "task_spec": {"Domain": "hydrology"}},
+            config_snapshot={"tool_manifest_hash": "sha256:test"},
+        )
+
+        self.assertNotEqual(first["_id"], second["_id"])
+        self.assertEqual(first["session_id"], second["session_id"])
+        self.assertNotIn("task_id", first)
+        self.assertEqual(second["snapshots"]["session"]["revision"], 5)
+
+
+
 if __name__ == "__main__":
     unittest.main()

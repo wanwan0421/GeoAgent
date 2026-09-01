@@ -12,6 +12,7 @@ from .state import SCHEMA_VERSION, new_agent_run_state
 from agents.structured_output import StageExecutionError, retry_call
 
 TERMINAL_STATUSES = {"succeeded", "degraded", "failed", "cancelled", "stale"}
+RUN_ID_FIELD = "runId"
 ALLOWED_TRANSITIONS = {
     "pending": {"running", "failed", "cancelled", "stale"},
     "running": {
@@ -90,8 +91,28 @@ class AgentRunRepository:
     def ensure_indexes(self) -> None:
         self.runs.create_index([("session_id", ASCENDING), ("created_at", -1)])
         self.runs.create_index([("status", ASCENDING), ("updated_at", ASCENDING)])
-        self.events.create_index([("run_id", ASCENDING), ("seq", ASCENDING)], unique=True)
-        self.usage_records.create_index([("run_id", ASCENDING), ("created_at", ASCENDING)])
+        for index_name, definition in self.events.index_information().items():
+            if list(definition.get("key") or []) == [
+                ("run_id", ASCENDING),
+                ("seq", ASCENDING),
+            ]:
+                self.events.drop_index(index_name)
+        self.events.create_index(
+            [(RUN_ID_FIELD, ASCENDING), ("seq", ASCENDING)],
+            name="runId_1_seq_1",
+            unique=True,
+        )
+        self._migrate_usage_schema()
+        for index_name, definition in self.usage_records.index_information().items():
+            if list(definition.get("key") or []) == [
+                ("run_id", ASCENDING),
+                ("created_at", ASCENDING),
+            ]:
+                self.usage_records.drop_index(index_name)
+        self.usage_records.create_index(
+            [(RUN_ID_FIELD, ASCENDING), ("created_at", ASCENDING)],
+            name="runId_1_created_at_1",
+        )
         retention_days = max(int(os.getenv("AGENT_EVENT_RETENTION_DAYS", "30")), 1)
         self.events.create_index(
             [("created_at", ASCENDING)],
@@ -129,7 +150,7 @@ class AgentRunRepository:
                 "_id": event_id,
                 "contractVersion": 1,
                 "type": event_type,
-                "runId": run_id,
+                RUN_ID_FIELD: run_id,
                 "stage": stage,
                 "seq": int(counter["seq"]),
                 "timestamp": now.isoformat(),
@@ -162,7 +183,7 @@ class AgentRunRepository:
         return retry_call(
             lambda: list(
                 self.events.find(
-                    {"run_id": run_id, "seq": {"$gt": max(int(after_seq), 0)}},
+                    {RUN_ID_FIELD: run_id, "seq": {"$gt": max(int(after_seq), 0)}},
                     {"_id": 0, "created_at": 0},
                 ).sort("seq", ASCENDING).limit(bounded_limit)
             ),
@@ -174,7 +195,7 @@ class AgentRunRepository:
         self.get(run_id)
         event = retry_call(
             lambda: self.events.find_one(
-                {"run_id": run_id},
+                {RUN_ID_FIELD: run_id},
                 {"_id": 0, "created_at": 0},
                 sort=[("seq", -1)],
             ),
@@ -184,7 +205,7 @@ class AgentRunRepository:
         return dict(event) if event else None
 
     def add_usage(self, run_id: str, delta: Dict[str, Any]) -> Dict[str, Any]:
-        """Atomically add provider-reported usage without coupling it to Run CAS revisions."""
+        """仅向不可变用量记录集合写入一次，运行主文档不保存汇总副本。"""
         numeric_fields = {
             "llm_calls",
             "embedding_calls",
@@ -198,69 +219,118 @@ class AgentRunRepository:
             "cached_tokens",
             "cost",
         }
-        increments = {
-            f"usage.{key}": value
-            for key, value in delta.items()
-            if key in numeric_fields and isinstance(value, (int, float)) and value
-        }
         now = utc_now()
         record_id = str(delta.get("record_id") or "").strip()
         if not record_id:
             raise ValueError("usage delta requires record_id")
+        run = self.get(run_id)
         by_model = delta.get("by_model")
-        update: Dict[str, Any] = {"$set": {"updated_at": now, "usage.currency": "USD"}}
-        if increments:
-            update["$inc"] = increments
-        update["$push"] = {"usage.applied_record_ids": record_id}
-        result = self.runs.find_one_and_update(
+        self.usage_records.update_one(
+            {"_id": record_id},
             {
-                "_id": run_id,
-                "usage.applied_record_ids": {"$ne": record_id},
+                "$setOnInsert": {
+                    RUN_ID_FIELD: run_id,
+                    "record_id": record_id,
+                    "scope": str(delta.get("scope") or ""),
+                    "created_at": now,
+                    "currency": "USD",
+                    "totals": {
+                        key: value
+                        for key, value in delta.items()
+                        if key in numeric_fields and isinstance(value, (int, float))
+                    },
+                    "by_model": list(by_model) if isinstance(by_model, list) else [],
+                }
             },
-            update,
-            return_document=ReturnDocument.AFTER,
+            upsert=True,
         )
-        if not result:
-            result = self.runs.find_one({"_id": run_id})
-            if not result:
-                raise AgentRunNotFound(run_id)
-            applied = ((result.get("usage") or {}).get("applied_record_ids") or [])
-            if record_id not in applied:
-                raise AgentRunConflict(f"failed to apply usage record {record_id}")
-        if increments or by_model:
-            self.usage_records.update_one(
-                {"_id": record_id},
-                {
-                    "$setOnInsert": {
-                        "run_id": run_id,
-                        "record_id": record_id,
-                        "scope": str(delta.get("scope") or ""),
-                        "created_at": now,
-                        "currency": "USD",
-                        "totals": {
-                            key: value
-                            for key, value in delta.items()
-                            if key in numeric_fields and isinstance(value, (int, float))
-                        },
-                        "by_model": list(by_model) if isinstance(by_model, list) else [],
-                    }
-                },
-                upsert=True,
-            )
-        return result
+        return run
 
     def list_usage_records(self, run_id: str) -> list[Dict[str, Any]]:
         self.get(run_id)
         return retry_call(
             lambda: list(
                 self.usage_records.find(
-                    {"run_id": run_id},
+                    {RUN_ID_FIELD: run_id},
                     {"_id": 0},
                 ).sort("created_at", ASCENDING)
             ),
             owner="agent_run_usage_repository",
             operation="agent-run.usage.list",
         )
+
+    def get_usage_summary(
+        self,
+        run_id: str,
+        *,
+        records: Optional[list[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """从专用明细记录聚合出 API/SSE 兼容的运行用量视图。"""
+        numeric_fields = (
+            "llm_calls", "embedding_calls", "reported_calls", "unreported_calls",
+            "priced_calls", "unpriced_calls", "tool_calls", "input_tokens",
+            "output_tokens", "cached_tokens", "cost",
+        )
+        summary: Dict[str, Any] = {key: 0 for key in numeric_fields}
+        summary["currency"] = "USD"
+        models: Dict[tuple[str, str], Dict[str, Any]] = {}
+        for record in records if records is not None else self.list_usage_records(run_id):
+            for key in numeric_fields:
+                value = (record.get("totals") or {}).get(key, 0)
+                if isinstance(value, (int, float)):
+                    summary[key] += value
+            for item in record.get("by_model") or []:
+                if not isinstance(item, dict):
+                    continue
+                kind = str(item.get("kind") or "unknown")
+                model = str(item.get("model") or "unknown")
+                aggregate = models.setdefault(
+                    (kind, model),
+                    {
+                        "kind": kind,
+                        "model": model,
+                        "priced": bool(item.get("priced")),
+                        "cost_source": str(item.get("cost_source") or "unpriced"),
+                        "rates_per_1m": dict(item.get("rates_per_1m") or {}),
+                        "calls": 0,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cached_tokens": 0,
+                        "cost": 0.0,
+                    },
+                )
+                aggregate["priced"] = aggregate["priced"] or bool(item.get("priced"))
+                for key in ("calls", "input_tokens", "output_tokens", "cached_tokens", "cost"):
+                    value = item.get(key, 0)
+                    if isinstance(value, (int, float)):
+                        aggregate[key] += value
+        summary["cost"] = round(float(summary["cost"]), 12)
+        summary["by_model"] = list(models.values())
+        return summary
+
+    def _migrate_usage_schema(self) -> None:
+        """将历史 run_id 迁为 runId，并仅移除已有明细的主文档重复汇总。"""
+        legacy_records = self.usage_records.find(
+            {"run_id": {"$exists": True}},
+            {"_id": 1, "run_id": 1},
+        )
+        for record in legacy_records:
+            legacy_run_id = str(record.get("run_id") or "").strip()
+            if not legacy_run_id:
+                continue
+            self.usage_records.update_one(
+                {"_id": record["_id"]},
+                {"$set": {RUN_ID_FIELD: legacy_run_id}, "$unset": {"run_id": ""}},
+            )
+        run_ids = self.usage_records.distinct(RUN_ID_FIELD)
+        if run_ids:
+            self.runs.update_many(
+                {
+                    "_id": {"$in": run_ids},
+                    "usage": {"$exists": True},
+                },
+                {"$unset": {"usage": ""}},
+            )
 
     def list_recoverable(self) -> list[Dict[str, Any]]:
         return retry_call(

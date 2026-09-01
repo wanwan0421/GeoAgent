@@ -587,8 +587,7 @@ def build_alignment_graph():
     graph_builder.add_edge("alignment_node", "decision_package_node")
     graph_builder.add_edge("decision_package_node", "auto_transform_node")
     graph_builder.add_edge("auto_transform_node", END)
-    # The alignment graph is a transient view; AgentRunState is checkpointed once
-    # by the supervisor after validation/publication.
+    # The alignment graph is transient; the supervisor records validated output in AgentRun.
     return graph_builder.compile()
 
 

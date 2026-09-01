@@ -13,20 +13,22 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from langchain.messages import AIMessageChunk, HumanMessage
+from langgraph.types import Command
 from pymongo import MongoClient
 
 from agents.alignment.graph import AlignmentState, alignment_agent
 from agents.checkpoint import close_checkpointer
 from agents.data_scan.graph import DataScanState, data_scan_agent
 from agents.model_recommend import tools as recommendation_tools
-from agents.model_recommend.graph import model_recommendation_agent
-from agents.model_contract.graph import model_contract_agent
-from agents.planning_common import build_task_hash, extract_workflow_inputs
+from agents.planning_common import (
+    build_task_hash,
+    extract_workflow_inputs,
+    is_explicit_model_selection_request,
+)
 from agents.prompt_cache import PROMPT_CACHE_POLICY_VERSION
 from agents.structured_output import (
     StageExecutionError,
     ValidationIssue,
-    async_retry_call,
     classify_exception,
     retry_call,
 )
@@ -38,10 +40,9 @@ from agents.usage import (
     reset_usage_accumulator,
     usage_scope,
 )
-from agents.task_spec.graph import task_spec_agent
 
 from .models import AlignmentRequest, CreateRunRequest, DataScanRequest, SlotBinding
-from .checkpoint import checkpoint_supervisor
+from .planning_graph import close_planning_parent_graph, get_planning_parent_graph
 from .repository import AgentRunConflict, AgentRunNotFound, AgentRunRepository, TERMINAL_STATUSES
 from .state import current_session_revision, degraded_slot_ids, output_record, output_value, profiles_by_slot
 from .validators import (
@@ -71,14 +72,6 @@ _recovery_tasks: set[asyncio.Task] = set()
 _shutting_down = False
 
 
-async def _checkpoint_current(repo: AgentRunRepository, run_id: str) -> None:
-    """先读取最新权威状态，再以单一重试策略写入 LangGraph Checkpoint。"""
-    current = repo.get(run_id)
-    await async_retry_call(
-        lambda: checkpoint_supervisor(current),
-        owner="supervisor_checkpoint_repository",
-        operation="supervisor.checkpoint",
-    )
 
 
 def _schedule_recovery(run_id: str) -> None:
@@ -168,6 +161,7 @@ async def stop_expiry_worker() -> None:
         _expiry_task.cancel()
     for task in [*_recovery_tasks, *_background_segments.values()]:
         task.cancel()
+    close_planning_parent_graph()
     close_checkpointer()
 
 # 将值转换为 JSON 安全的格式，确保 ObjectId 和 datetime 类型可以被序列化。
@@ -206,10 +200,9 @@ async def _exclusive(run_id: str, source: AsyncIterator[str]) -> AsyncIterator[s
 def _event(repo: AgentRunRepository, run_id: str, event_type: str, stage: str, data: Any = None) -> Dict[str, Any]:
     payload = _json_safe(data)
     if event_type in {"final", "error"}:
-        current = repo.get(run_id)
         payload = {
             **(payload if isinstance(payload, dict) else {"value": payload}),
-            "usage": _json_safe(current.get("usage") or {}),
+            "usage": _json_safe(repo.get_usage_summary(run_id)),
         }
     return repo.append_event(
         run_id,
@@ -563,10 +556,152 @@ def _planning_state(
         "request_id": request_id,
         "user_id": run["user_id"],
         "latest_user_query": query,
+        "model_selection_requested": is_explicit_model_selection_request(query),
         "Task_spec": task_spec,
         "task_hash": task_hash,
         "tool_scope_id": task_hash,
     }
+
+
+def _validate_task_spec_before_model_selection(state: Dict[str, Any]) -> None:
+    """仅在用户未明确选择模型时执行任务规范必填校验。"""
+    if state.get("model_selection_requested"):
+        return
+    try:
+        validate_task_spec(state.get("Task_spec") or {})
+    except ValidationFailure as exc:
+        logger.warning("任务规范最终校验失败: %s", exc)
+        raise StageExecutionError(
+            code="FINAL_TASK_SPEC_INVALID",
+            message="请补充任务目标，例如要处理的对象、区域或时间范围。",
+            category="business",
+            owner="supervisor_final_validator",
+            retryable=False,
+            operation="task-spec.final-validate",
+            issues=[
+                ValidationIssue(
+                    code="FINAL_TASK_SPEC_INVALID",
+                    category="business",
+                    message="任务信息不完整，请补充任务目标后再试。",
+                    repairable=False,
+                    action="ask_user",
+                    owner="supervisor_final_validator",
+                )
+            ],
+        ) from exc
+
+def _planning_parent_input(
+    state: Dict[str, Any],
+    *,
+    run_id: str,
+    start_stage: str,
+) -> Dict[str, Any]:
+    """
+    构建规划父图的输入状态，包含运行 ID 和起始阶段。
+    """
+    return {
+        **state,
+        "planning_parent_run_id": run_id,
+        "planning_parent_start": start_stage,
+    }
+
+
+def _planning_parent_stream_item(item: Any) -> tuple[tuple[str, ...], str, Any]:
+    """
+    将规划父图的流式输出项解析为命名空间、模式和数据。
+    """
+    if isinstance(item, dict) and {"type", "ns", "data"}.issubset(item):
+        return tuple(item["ns"] or ()), str(item["type"]), item["data"]
+
+    namespace: tuple[str, ...] = ()
+    payload = item
+    if isinstance(item, tuple) and len(item) == 3 and isinstance(item[0], tuple):
+        return tuple(item[0]), str(item[1]), item[2]
+    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], tuple):
+        namespace = tuple(item[0])
+        payload = item[1]
+    if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], str):
+        return namespace, payload[0], payload[1]
+    return namespace, "updates", payload
+
+
+def _planning_stage_from_namespace(namespace: tuple[str, ...]) -> Optional[str]:
+    if not namespace:
+        return None
+    stage = str(namespace[0]).split(":", 1)[0]
+    return stage if stage in {"task-spec", "model-recommend", "model-contract"} else None
+
+
+async def _stream_planning_parent_stage(
+    parent_graph: Any,
+    *,
+    stage: str,
+    input_state: Optional[Dict[str, Any]],
+    run_id: str,
+    recursion_limit: int,
+    callbacks: list[Any],
+    stream_mode: list[str],
+) -> AsyncIterator[tuple[str, Any]]:
+    """流式转发父图中指定子图的事件。"""
+    async for item in parent_graph.astream(
+        input_state,
+        config={
+            "recursion_limit": recursion_limit,
+            "configurable": {"thread_id": run_id},
+            "callbacks": callbacks,
+        },
+        stream_mode=stream_mode,
+        subgraphs=True,
+    ):
+        namespace, mode, chunk = _planning_parent_stream_item(item)
+        if _planning_stage_from_namespace(namespace) == stage:
+            yield mode, chunk
+
+
+def _interrupt_payload(chunk: Any) -> Dict[str, Any]:
+    if not isinstance(chunk, dict):
+        return {}
+    values = chunk.get("__interrupt__") or []
+    if not isinstance(values, (list, tuple)):
+        values = [values]
+    if not values:
+        return {}
+    value = getattr(values[0], "value", values[0])
+    return dict(value) if isinstance(value, dict) else {}
+
+
+async def _wait_for_planning_interrupt(
+    parent_graph: Any,
+    *,
+    run_id: str,
+    status: str,
+) -> Dict[str, Any]:
+    """继续父图，直到进入指定的用户等待中断。"""
+    async for item in parent_graph.astream(
+        None,
+        config={"configurable": {"thread_id": run_id}},
+        stream_mode=["updates"],
+    ):
+        namespace, mode, chunk = _planning_parent_stream_item(item)
+        if namespace or mode != "updates":
+            continue
+        payload = _interrupt_payload(chunk)
+        if payload.get("status") == status:
+            return payload
+    raise RuntimeError(f"规划父图未进入 {status} 中断")
+
+
+async def _resume_data_wait(parent_graph: Any, run_id: str) -> None:
+    """数据已完成扫描后结束父图中的等待中断。"""
+    snapshot = await parent_graph.aget_state(
+        {"configurable": {"thread_id": run_id}}
+    )
+    if "wait-for-data" not in set(getattr(snapshot, "next", ()) or ()):
+        return
+    await parent_graph.ainvoke(
+        Command(resume={"status": "data_ready"}),
+        config={"configurable": {"thread_id": run_id}},
+    )
 
 
 async def _publish_validated_stage(
@@ -613,10 +748,10 @@ def _record_missing_business_input(
     candidate: Dict[str, Any],
     issues: list[Dict[str, Any]],
 ) -> None:
-    """Only the Task Spec business gate may put a run into waiting_for_input."""
+    """将任务规范中断投影为供 API 和 SSE 消费的运行状态。"""
     error = {
         "type": "input",
-        "message": "required business facts are missing",
+        "message": "缺少必要业务信息",
         "retryable": False,
         "details": {
             "code": "MISSING_BUSINESS_INPUT",
@@ -731,15 +866,15 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
         yield _sse(_event(repo, run_id, "status_changed", "task-spec", {"status": "running", "alreadyActive": True}))
         return
     try:
-        await _checkpoint_current(repo, run_id)
+        planning_parent_graph = get_planning_parent_graph()
     except Exception as exc:
         failure, error, status = _persist_classified_failure(
             repo,
             run_id,
             stage="task-spec",
             exc=exc,
-            owner="supervisor_checkpoint_repository",
-            operation="supervisor.checkpoint",
+            owner="planning_parent_checkpoint",
+            operation="planning-parent.initialize",
         )
         for retry_event in failure.retry_events:
             yield _sse(_event(repo, run_id, "retry_scheduled", "task-spec", retry_event))
@@ -752,21 +887,25 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
     active_model_usage_token: Any = None
 
     async def execute() -> AsyncIterator[str]:
-        """Run differentiated subgraphs once; each subgraph owns its repair policy."""
+        """
+        执行任务的主要逻辑，包括任务规范验证、模型推荐和合同验证等阶段
+        并通过异步迭代器返回每个阶段的事件和状态更新
+        """
         nonlocal active_model_usage, active_model_usage_token
+        planning_parent_started = False
 
         task_record = output_record(repo.get(run_id), "task_spec")
         stored_task = task_record.get("value") or {}
         stored_task_revision = task_record.get("published_session_revision")
         task_state: Dict[str, Any]
         if stored_task_revision is not None and stored_task:
-            validate_task_spec(stored_task)
             task_state = _planning_state(
                 run,
                 stage="task-spec",
                 attempt=1,
                 task_spec=stored_task,
             )
+            _validate_task_spec_before_model_selection(task_state)
             revision = int(stored_task_revision)
             yield _sse(
                 _event(
@@ -783,7 +922,6 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
             )
         else:
             _patch_current(repo, run_id, {"stage": "task-spec"})
-            await _checkpoint_current(repo, run_id)
             yield _sse(_event(repo, run_id, "stage_started", "task-spec", {"attempt": 1}))
             task_input = _planning_state(
                 run,
@@ -796,18 +934,20 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
             )
             task_state = dict(task_input)
             task_usage = ProviderUsageAccumulator(scope="task-spec")
+            planning_parent_started = True
             try:
                 with usage_scope(task_usage):
-                    async for mode, chunk in task_spec_agent.astream(
-                        task_input,
-                        config={
-                            "recursion_limit": 50,
-                            "configurable": {
-                                "thread_id": run_id,
-                                "checkpoint_ns": "task-spec",
-                            },
-                            "callbacks": [ProviderUsageCallback(task_usage, "gpt-4o-mini")],
-                        },
+                    async for mode, chunk in _stream_planning_parent_stage(
+                        planning_parent_graph,
+                        stage="task-spec",
+                        input_state=_planning_parent_input(
+                            task_input,
+                            run_id=run_id,
+                            start_stage="task-spec",
+                        ),
+                        run_id=run_id,
+                        recursion_limit=50,
+                        callbacks=[ProviderUsageCallback(task_usage, "gpt-4o-mini")],
                         stream_mode=["updates", "values"],
                     ):
                         if mode == "values" and isinstance(chunk, dict):
@@ -855,28 +995,7 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
                     )
                 )
                 return
-            try:
-                validate_task_spec(task_spec)
-            except ValidationFailure as exc:
-                raise StageExecutionError(
-                    code="FINAL_TASK_SPEC_INVALID",
-                    message=str(exc),
-                    category="business",
-                    owner="supervisor_final_validator",
-                    retryable=False,
-                    operation="task-spec.final-validate",
-                    issues=[
-                        ValidationIssue(
-                            code="FINAL_TASK_SPEC_INVALID",
-                            category="business",
-                            message=issue,
-                            repairable=False,
-                            action="fail",
-                            owner="supervisor_final_validator",
-                        )
-                        for issue in exc.issues
-                    ],
-                ) from exc
+            _validate_task_spec_before_model_selection(task_state)
             revision = await _publish_validated_stage(
                 repo,
                 run_id,
@@ -923,7 +1042,6 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
             )
         else:
             _patch_current(repo, run_id, {"stage": "model-recommend"})
-            await _checkpoint_current(repo, run_id)
             yield _sse(
                 _event(repo, run_id, "stage_started", "model-recommend", {"attempt": 1})
             )
@@ -943,17 +1061,22 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
             active_model_usage = model_usage
             active_model_usage_token = model_usage_token
             tool_calls_before = int(model_input.get("tool_call_count") or 0)
-            try:
-                async for mode, chunk in model_recommendation_agent.astream(
+            parent_input = None
+            if not planning_parent_started:
+                parent_input = _planning_parent_input(
                     model_input,
-                    config={
-                        "recursion_limit": 50,
-                        "configurable": {
-                            "thread_id": run_id,
-                            "checkpoint_ns": "model-recommend",
-                        },
-                        "callbacks": [ProviderUsageCallback(model_usage, "gpt-4o-mini")],
-                    },
+                    run_id=run_id,
+                    start_stage="model-recommend",
+                )
+                planning_parent_started = True
+            try:
+                async for mode, chunk in _stream_planning_parent_stage(
+                    planning_parent_graph,
+                    stage="model-recommend",
+                    input_state=parent_input,
+                    run_id=run_id,
+                    recursion_limit=50,
+                    callbacks=[ProviderUsageCallback(model_usage, "gpt-4o-mini")],
                     stream_mode=["messages", "updates", "values"],
                 ):
                     if mode == "messages":
@@ -1102,7 +1225,6 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
             )
         else:
             _patch_current(repo, run_id, {"stage": "model-contract"})
-            await _checkpoint_current(repo, run_id)
             yield _sse(
                 _event(repo, run_id, "stage_started", "model-contract", {"attempt": 1})
             )
@@ -1113,20 +1235,23 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
             }
             contract_state = dict(contract_input)
             contract_usage = ProviderUsageAccumulator(scope="model-contract")
+            parent_input = None
+            if not planning_parent_started:
+                parent_input = _planning_parent_input(
+                    contract_input,
+                    run_id=run_id,
+                    start_stage="model-contract",
+                )
+                planning_parent_started = True
             try:
                 with usage_scope(contract_usage):
-                    async for mode, chunk in model_contract_agent.astream(
-                        contract_input,
-                        config={
-                            "recursion_limit": 100,
-                            "configurable": {
-                                "thread_id": run_id,
-                                "checkpoint_ns": "model-contract",
-                            },
-                            "callbacks": [
-                                ProviderUsageCallback(contract_usage, "gpt-4o-mini")
-                            ],
-                        },
+                    async for mode, chunk in _stream_planning_parent_stage(
+                        planning_parent_graph,
+                        stage="model-contract",
+                        input_state=parent_input,
+                        run_id=run_id,
+                        recursion_limit=100,
+                        callbacks=[ProviderUsageCallback(contract_usage, "gpt-4o-mini")],
                         stream_mode=["updates", "values"],
                     ):
                         if mode == "values" and isinstance(chunk, dict):
@@ -1176,6 +1301,12 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
                 )
             )
 
+        if planning_parent_started:
+            await _wait_for_planning_interrupt(
+                planning_parent_graph,
+                run_id=run_id,
+                status="waiting_for_data",
+            )
         _transition_current(
             repo,
             run_id,
@@ -1183,7 +1314,6 @@ async def start_stream(run_id: str) -> AsyncIterator[str]:
             "waiting_for_data",
             "waiting-for-data",
         )
-        await _checkpoint_current(repo, run_id)
         yield _sse(
             _event(
                 repo,
@@ -1333,10 +1463,6 @@ async def _scan_one(
                             data_scan_agent.ainvoke(
                                 state,
                                 config={
-                                    "configurable": {
-                                        "thread_id": run_id,
-                                        "checkpoint_ns": f"data-scan:{binding.slot_id}:attempt-{attempt}",
-                                    },
                                     "recursion_limit": 50,
                                     "callbacks": [ProviderUsageCallback(scan_usage, "gpt-4o-mini")],
                                 },
@@ -1476,22 +1602,6 @@ async def data_scan_stream(run_id: str, request: DataScanRequest) -> AsyncIterat
     except AgentRunConflict:
         yield _sse(_event(repo, run_id, "status_changed", "data-scan", {"status": "running", "alreadyActive": True}))
         return
-    try:
-        await _checkpoint_current(repo, run_id)
-    except Exception as exc:
-        failure, error, status = _persist_classified_failure(
-            repo,
-            run_id,
-            stage="data-scan",
-            exc=exc,
-            owner="supervisor_checkpoint_repository",
-            operation="supervisor.checkpoint",
-        )
-        for retry_event in failure.retry_events:
-            yield _sse(_event(repo, run_id, "retry_scheduled", "data-scan", retry_event))
-        event_type = "final" if status == "stale" else "error"
-        yield _sse(_event(repo, run_id, event_type, status, _run_error_event_data(error, status=status)))
-        return
     yield _sse(_event(repo, run_id, "stage_started", "data-scan", {"status": "running", "slotCount": len(request.bindings)}))
 
     queue: asyncio.Queue = asyncio.Queue()
@@ -1529,7 +1639,6 @@ async def data_scan_stream(run_id: str, request: DataScanRequest) -> AsyncIterat
                 "waiting-for-data",
                 {"slots": [item["binding"].slot_id for item in required_failures]},
             )
-            await _checkpoint_current(repo, run_id)
             yield _sse(
                 _event(
                     repo,
@@ -1569,8 +1678,8 @@ async def data_scan_stream(run_id: str, request: DataScanRequest) -> AsyncIterat
         revision = int(published_revision) if published_revision is not None else await _publish_and_record(
             repo, run_id, request.expected_session_revision, "data_profiles", profiles,
         )
+        await _resume_data_wait(get_planning_parent_graph(), run_id)
         _transition_current(repo, run_id, {"running"}, "waiting_for_alignment", "waiting-for-alignment")
-        await _checkpoint_current(repo, run_id)
         yield _sse(
             _event(
                 repo,
@@ -1650,22 +1759,6 @@ async def alignment_stream(run_id: str, request: AlignmentRequest) -> AsyncItera
     except AgentRunConflict:
         yield _sse(_event(repo, run_id, "status_changed", "alignment", {"status": "running", "alreadyActive": True}))
         return
-    try:
-        await _checkpoint_current(repo, run_id)
-    except Exception as exc:
-        failure, error, status = _persist_classified_failure(
-            repo,
-            run_id,
-            stage="alignment",
-            exc=exc,
-            owner="supervisor_checkpoint_repository",
-            operation="supervisor.checkpoint",
-        )
-        for retry_event in failure.retry_events:
-            yield _sse(_event(repo, run_id, "retry_scheduled", "alignment", retry_event))
-        event_type = "final" if status == "stale" else "error"
-        yield _sse(_event(repo, run_id, event_type, status, _run_error_event_data(error, status=status)))
-        return
     yield _sse(_event(repo, run_id, "stage_started", "alignment", {"status": "running"}))
     current = repo.get(run_id)
     profile_map = profiles_by_slot(current)
@@ -1692,7 +1785,6 @@ async def alignment_stream(run_id: str, request: AlignmentRequest) -> AsyncItera
                         alignment_agent.ainvoke(
                             initial,
                             config={
-                                "configurable": {"thread_id": run_id, "checkpoint_ns": "alignment"},
                                 "recursion_limit": 50,
                                 "callbacks": [ProviderUsageCallback(alignment_usage, "gpt-4o-mini")],
                             },
@@ -1757,7 +1849,6 @@ async def alignment_stream(run_id: str, request: AlignmentRequest) -> AsyncItera
             alignment_payload,
         )
         _transition_current(repo, run_id, {"running"}, terminal, "completed")
-        await _checkpoint_current(repo, run_id)
         yield _sse(
             _event(
                 repo,
@@ -2102,14 +2193,12 @@ def _stop_run(run_id: str, status: str):
 @router.post("/{run_id}/cancel", dependencies=[Depends(require_internal_agent_token)])
 async def cancel_run(run_id: str):
     result = _stop_run(run_id, "cancelled")
-    await _checkpoint_current(get_repository(), run_id)
     return result
 
 
 @router.post("/{run_id}/stale", dependencies=[Depends(require_internal_agent_token)])
 async def stale_run(run_id: str):
     result = _stop_run(run_id, "stale")
-    await _checkpoint_current(get_repository(), run_id)
     return result
 
 
@@ -2117,10 +2206,12 @@ async def stale_run(run_id: str):
 async def get_run(run_id: str):
     repo = get_repository()
     run = repo.get(run_id)
+    usage_records = repo.list_usage_records(run_id)
+    run_view = {**run, "usage": repo.get_usage_summary(run_id, records=usage_records)}
     return {
-        "run": _json_safe(run),
+        "run": _json_safe(run_view),
         "slots": _json_safe(repo.list_slots(run_id)),
-        "usageRecords": _json_safe(repo.list_usage_records(run_id)),
+        "usageRecords": _json_safe(usage_records),
     }
 
 

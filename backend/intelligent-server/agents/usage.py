@@ -288,6 +288,9 @@ def usage_scope(accumulator: ProviderUsageAccumulator):
 
 
 def record_embedding_response(response: Any, model: str) -> None:
+    """
+    记录嵌入响应
+    """
     accumulator = _current_accumulator.get()
     if accumulator is None:
         return
@@ -309,6 +312,9 @@ def record_embedding_response(response: Any, model: str) -> None:
 
 
 def record_embedding_error(model: str) -> None:
+    """
+    记录嵌入错误
+    """
     accumulator = _current_accumulator.get()
     if accumulator is not None:
         accumulator.add_call(model, None, kind="embedding")

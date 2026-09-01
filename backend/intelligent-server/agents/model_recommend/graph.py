@@ -2,7 +2,6 @@ from typing import Annotated, Any, Dict, Optional, get_args, get_origin, get_typ
 
 import inspect
 import json
-import logging
 
 from langchain.messages import ToolMessage
 from langgraph.graph import END, START, StateGraph
@@ -19,7 +18,6 @@ from ..planning_common import (
     log_context_usage,
     scoped_tool_results_envelope,
 )
-from ..store import Store
 from ..structured_output import StageExecutionError, retry_call
 from . import tools
 
@@ -87,15 +85,8 @@ def reusable_tool_observation(
         if model_md5 and cached.get("md5") == model_md5:
             return cached
     if tool_name == "search_relevant_models":
-        requested_query = args.get("user_query_text") or ""
-        requested_top_k = int(args.get("top_k") or 10)
-        cached_query = str(cached.get("query") or "").strip()
-        cached_top_k = int(cached.get("top_k") or cached.get("count") or 0)
-        if (
-            (not requested_query or requested_query == cached_query)
-            and cached_top_k >= requested_top_k
-        ):
-            return cached
+        # 同一任务范围内只允许一次候选检索，避免 LLM 重复调用导致重复向量化。
+        return cached
     return None
 
 
@@ -266,6 +257,7 @@ def recommend_model_node(state: ModelState) -> Dict[str, Any]:
         "dialogue_context",
         "summary_context",
         "active_evidence",
+        "user_preference_context",
     ]
     base_system_prompt = """
         # 角色
@@ -281,7 +273,7 @@ def recommend_model_node(state: ModelState) -> Dict[str, Any]:
         - 没有合适候选或工具错误无法修复时，应明确说明无法完成推荐，不得编造模型。
 
         # 推荐依据与输出要求
-        - 最终推荐必须基于 `search_most_model` 返回的真实模型详情，不得根据长期记忆或主观猜测补全事实。
+        - 最终推荐必须基于 `search_most_model` 返回的真实模型详情；用户行为偏好只能影响表达和交互方式，不能补全模型事实。
         - 使用中文 Markdown 输出，说明所选模型、与任务的匹配原因、主要优势、局限性和重要的输入数据注意事项。
     """
     ctx_mgr = create_context_manager()
@@ -296,8 +288,7 @@ def recommend_model_node(state: ModelState) -> Dict[str, Any]:
             if relevant_models
             else [tools.search_relevant_models]
         ),
-        include_task_memory=False,
-        include_model_memory=False,
+        include_user_preferences=True,
         prompt_name="model-recommend",
         prompt_version="v1",
     )
@@ -448,21 +439,6 @@ def tool_node(state: ModelState) -> Dict[str, Any]:
                     tool_results[tool_name] = observation
                 else:
                     recommended_model = model_detail
-                    try:
-                        user_id = state.get("user_id")
-                        if user_id:
-                            Store().add_model_memory(
-                                user_id=user_id,
-                                model_md5=recommended_model["md5"],
-                                model_name=recommended_model["name"],
-                                reason=(
-                                    "为任务选择："
-                                    f"{(state.get('Task_spec') or {}).get('Target_object', '')}"
-                                ),
-                                success=True,
-                            )
-                    except Exception:
-                        logging.exception("写入可选模型记忆失败")
 
         tool_messages.append(ToolMessage(
             content=json.dumps(observation, ensure_ascii=False),

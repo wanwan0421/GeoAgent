@@ -135,6 +135,98 @@ class AgentRunRepositoryTests(unittest.TestCase):
         self.assertEqual(inserted["seq"], 42)
         self.assertEqual(inserted["data"], {"text": "hello"})
 
+    def test_event_reads_use_the_persisted_run_id_field(self):
+        database = FakeDatabase()
+        database.collections["agentRunEvents"] = MagicMock()
+        database.collections["agentRunEvents"].find.return_value.sort.return_value.limit.return_value = []
+        repository = AgentRunRepository(database)
+        database.collections["agentRuns"].find_one.return_value = {
+            "_id": "run-1",
+            "schema_version": 2,
+        }
+
+        repository.list_events("run-1", after_seq=4)
+        repository.latest_event("run-1")
+
+        database.collections["agentRunEvents"].find.assert_called_once_with(
+            {"runId": "run-1", "seq": {"$gt": 4}},
+            {"_id": 0, "created_at": 0},
+        )
+        database.collections["agentRunEvents"].find_one.assert_called_with(
+            {"runId": "run-1"},
+            {"_id": 0, "created_at": 0},
+            sort=[("seq", -1)],
+        )
+
+    def test_event_index_uses_run_id_field_and_removes_legacy_index(self):
+        database = FakeDatabase()
+        database.collections["agentRunEvents"] = MagicMock()
+        database.collections["agentRunUsageRecords"] = MagicMock()
+        database.collections["agentRunEvents"].index_information.return_value = {
+            "run_id_1_seq_1": {"key": [("run_id", 1), ("seq", 1)]},
+        }
+        repository = AgentRunRepository(database)
+
+        repository.ensure_indexes()
+
+        database.collections["agentRunEvents"].drop_index.assert_called_once_with("run_id_1_seq_1")
+        database.collections["agentRunEvents"].create_index.assert_any_call(
+            [("runId", 1), ("seq", 1)],
+            name="runId_1_seq_1",
+            unique=True,
+        )
+
+    def test_usage_is_stored_once_in_dedicated_records_and_read_by_run_id(self):
+        database = FakeDatabase()
+        database.collections["agentRunUsageRecords"] = MagicMock()
+        repository = AgentRunRepository(database)
+        database.collections["agentRuns"].find_one.return_value = {
+            "_id": "run-1",
+            "schema_version": 2,
+        }
+
+        repository.add_usage(
+            "run-1",
+            {
+                "record_id": "usage-1",
+                "scope": "model-recommend",
+                "llm_calls": 1,
+                "input_tokens": 12,
+                "by_model": [],
+            },
+        )
+        repository.list_usage_records("run-1")
+
+        database.collections["agentRuns"].find_one_and_update.assert_not_called()
+        database.collections["agentRunUsageRecords"].update_one.assert_called_once()
+        inserted = database.collections["agentRunUsageRecords"].update_one.call_args.args[1]["$setOnInsert"]
+        self.assertEqual(inserted["runId"], "run-1")
+        database.collections["agentRunUsageRecords"].find.assert_called_with(
+            {"runId": "run-1"},
+            {"_id": 0},
+        )
+
+    def test_usage_summary_aggregates_dedicated_records(self):
+        repository = AgentRunRepository(FakeDatabase())
+        summary = repository.get_usage_summary(
+            "run-1",
+            records=[
+                {
+                    "totals": {"llm_calls": 1, "input_tokens": 100, "cost": 0.1},
+                    "by_model": [{"kind": "llm", "model": "model-a", "calls": 1, "input_tokens": 100, "cost": 0.1}],
+                },
+                {
+                    "totals": {"llm_calls": 2, "input_tokens": 30, "cost": 0.02},
+                    "by_model": [{"kind": "llm", "model": "model-a", "calls": 2, "input_tokens": 30, "cost": 0.02}],
+                },
+            ],
+        )
+
+        self.assertEqual(summary["llm_calls"], 3)
+        self.assertEqual(summary["input_tokens"], 130)
+        self.assertEqual(summary["by_model"][0]["calls"], 3)
+        self.assertAlmostEqual(summary["cost"], 0.12)
+
     def test_transition_uses_revision_and_allowed_source_status(self):
         database = FakeDatabase()
         repository = AgentRunRepository(database)
@@ -232,7 +324,7 @@ class ContractValidatorTests(unittest.TestCase):
         self.assertEqual(first, stable_slot_id("model", "state-a", "event-a", 0, "rainfall"))
 
     def test_model_validator_requires_evidence_and_exact_slots(self):
-        with self.assertRaisesRegex(ValidationFailure, "detailed model workflow"):
+        with self.assertRaisesRegex(ValidationFailure, "模型工作流"):
             validate_recommended_model(
                 {"name": "invented", "md5": "invented"},
                 {"search_relevant_models": {"models": [{"modelMd5": "invented"}]}},
@@ -249,7 +341,7 @@ class ContractValidatorTests(unittest.TestCase):
             {"search_relevant_models": {"models": [{"modelMd5": "real"}]}},
         )
         workflow = [{"slot_id": "slot-a"}, {"slot_id": "slot-b"}]
-        with self.assertRaisesRegex(ValidationFailure, "missing slots"):
+        with self.assertRaisesRegex(ValidationFailure, "缺少槽位"):
             validate_model_contract({"Required_slots": [{"Slot_id": "slot-a"}]}, workflow)
 
     def test_contract_slot_identity_matches_workflow_exactly(self):

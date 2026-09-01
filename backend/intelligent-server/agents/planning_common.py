@@ -66,9 +66,7 @@ CONTEXT_CONFIG = ContextConfig(
     tool_result_max_tokens=env_int("CONTEXT_TOOL_RESULT_MAX_TOKENS"),
     summary_max_tokens=env_int("CONTEXT_SUMMARY_MAX_TOKENS"),
     recent_dialogue_turns=env_int("CONTEXT_RECENT_DIALOGUE_TURNS"),
-    long_memory_max_tokens=env_int("CONTEXT_LONG_MEMORY_MAX_TOKENS"),
-    long_memory_top_k=env_int("CONTEXT_LONG_MEMORY_TOP_K"),
-    long_memory_min_score=env_float("CONTEXT_LONG_MEMORY_MIN_SCORE"),
+    user_preference_max_tokens=env_int("CONTEXT_USER_PREFERENCE_MAX_TOKENS"),
     output_reserve_tokens=env_int("CONTEXT_OUTPUT_RESERVE_TOKENS"),
     protocol_reserve_tokens=env_int("CONTEXT_PROTOCOL_RESERVE_TOKENS"),
 )
@@ -78,6 +76,19 @@ CONTEXT_CONFIG.validate()
 def replace_state_value(current: Any, incoming: Any) -> Any:
     return current if incoming is None else incoming
 
+
+_MODEL_SELECTION_ACTION_MARKERS = (
+    "use", "select", "choose", "pick",
+    "使用", "选择", "指定", "采用", "调用", "想用", "要用",
+)
+
+
+def is_explicit_model_selection_request(query: str) -> bool:
+    """判断用户是否在明确表达模型选择意图。"""
+    normalized = str(query or "").casefold()
+    if "模型" not in normalized and "model" not in normalized:
+        return False
+    return any(marker in normalized for marker in _MODEL_SELECTION_ACTION_MARKERS)
 
 def messages_reducer(current: list[AnyMessage], incoming: Any) -> list[AnyMessage]:
     current = current or []
@@ -126,6 +137,7 @@ class PlanningState(TypedDict):
     business_repair_count: Annotated[int, replace_state_value]
     retry_events: Annotated[list[Dict[str, Any]], replace_state_value]
     requires_user_input: Annotated[bool, replace_state_value]
+    model_selection_requested: Annotated[bool, replace_state_value]
     contract_skeleton: Annotated[list[Dict[str, Any]], replace_state_value]
     contract_batches: Annotated[list[list[Dict[str, Any]]], replace_state_value]
     contract_batch_index: Annotated[int, replace_state_value]

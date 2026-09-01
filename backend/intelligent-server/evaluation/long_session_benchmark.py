@@ -82,9 +82,7 @@ def build_config() -> ContextConfig:
         tool_result_max_tokens=_env_int("CONTEXT_TOOL_RESULT_MAX_TOKENS"),
         summary_max_tokens=_env_int("CONTEXT_SUMMARY_MAX_TOKENS"),
         recent_dialogue_turns=_env_int("CONTEXT_RECENT_DIALOGUE_TURNS"),
-        long_memory_max_tokens=_env_int("CONTEXT_LONG_MEMORY_MAX_TOKENS"),
-        long_memory_top_k=_env_int("CONTEXT_LONG_MEMORY_TOP_K"),
-        long_memory_min_score=_env_float("CONTEXT_LONG_MEMORY_MIN_SCORE"),
+        user_preference_max_tokens=_env_int("CONTEXT_USER_PREFERENCE_MAX_TOKENS"),
         output_reserve_tokens=_env_int("CONTEXT_OUTPUT_RESERVE_TOKENS"),
         protocol_reserve_tokens=_env_int("CONTEXT_PROTOCOL_RESERVE_TOKENS"),
     )

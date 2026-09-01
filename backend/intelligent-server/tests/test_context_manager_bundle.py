@@ -12,17 +12,11 @@ from agents.context_manager import ContextConfig, ContextManager
 
 
 class FakeStore:
-    def retrieve_user_snapshot(self, user_id, query):
-        return {"summary": f"profile for {user_id}", "score": 0.0}
-
-    def retrieve_task_memory(self, user_id, query, limit=3):
-        return [
-            {"summary": "low", "score": 0.1},
-            {"summary": "watershed task", "score": 0.8, "task_spec": {"Domain": "hydrology"}},
-        ]
-
-    def retrieve_model_memory(self, user_id, query, limit=3):
-        return [{"model_name": "SWAT", "reason": "watershed", "score": 0.9}]
+    def get_user_preferences(self, user_id):
+        return {
+            "interaction": {"language": "zh-CN", "response_style": "concise"},
+            "workflow": {"confirm_before_model_change": True},
+        }
 
 
 def make_manager(window_tokens=4000, tool_limit=1200) -> ContextManager:
@@ -32,9 +26,7 @@ def make_manager(window_tokens=4000, tool_limit=1200) -> ContextManager:
         tool_result_max_tokens=tool_limit,
         summary_max_tokens=900,
         recent_dialogue_turns=6,
-        long_memory_max_tokens=450,
-        long_memory_top_k=3,
-        long_memory_min_score=0.3,
+        user_preference_max_tokens=450,
         output_reserve_tokens=512,
         protocol_reserve_tokens=128,
     )
@@ -203,12 +195,16 @@ class ContextBundleTests(unittest.TestCase):
             self.assertIn(f"question-{index}", merged)
             self.assertIn(f"answer-{index}", merged)
 
-    def test_long_memory_combines_top_three_under_budget(self):
+    def test_user_preferences_are_bounded_and_separate_from_task_facts(self):
         manager = make_manager()
-        context = manager.build_long_memory_context("u1", "watershed", True, True)
-        count = len(context["task_memory"]) + len(context["model_memory"])
-        self.assertLessEqual(count, 3)
-        self.assertLessEqual(manager.count_tokens(context), manager.config.long_memory_max_tokens)
+        context = manager.build_user_preference_context("u1")
+
+        self.assertEqual(context["interaction"]["language"], "zh-CN")
+        self.assertTrue(context["workflow"]["confirm_before_model_change"])
+        self.assertLessEqual(
+            manager.count_tokens(context),
+            manager.config.user_preference_max_tokens,
+        )
 
 
 if __name__ == "__main__":

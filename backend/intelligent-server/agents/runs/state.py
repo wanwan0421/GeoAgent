@@ -35,7 +35,10 @@ SlotStatus = Literal[
 
 class RunSnapshots(BaseModel):
     """
-    The only immutable request/session/config capture for an AgentRun.
+    The immutable request/session/config capture for one AgentRun.
+
+    Each new Agent request creates a new run ID. The session snapshot is read-only
+    context captured at activation time; Session remains the authority for task facts.
 
     - input: facts submitted by the caller for this run.
     - session: the session projection read at activation time.
@@ -124,24 +127,6 @@ class WorkState(BaseModel):
     alignment: OutputState = Field(default_factory=OutputState)
 
 
-class UsageState(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    llm_calls: int = Field(default=0, ge=0)
-    embedding_calls: int = Field(default=0, ge=0)
-    reported_calls: int = Field(default=0, ge=0)
-    unreported_calls: int = Field(default=0, ge=0)
-    priced_calls: int = Field(default=0, ge=0)
-    unpriced_calls: int = Field(default=0, ge=0)
-    tool_calls: int = Field(default=0, ge=0)
-    input_tokens: int = Field(default=0, ge=0)
-    output_tokens: int = Field(default=0, ge=0)
-    cached_tokens: int = Field(default=0, ge=0)
-    cost: float = Field(default=0.0, ge=0)
-    currency: str = "USD"
-    applied_record_ids: list[str] = Field(default_factory=list)
-
-
 class RecoveryState(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -152,7 +137,8 @@ class RecoveryState(BaseModel):
 class AgentRunState(BaseModel):
     """
     初始化一个新的 AgentRunState 实例，包含会话 ID、用户 ID、输入快照、会话快照和配置快照等信息。
-    该实例用于跟踪和管理 Agent 的运行状态，包括运行状态、阶段、修订版本、租约状态、错误信息、工作状态和使用情况等。
+    该实例用于跟踪和管理一次 Agent 运行；会话事实由 snapshots.session 只读携带，
+    而不是由 Run 或 Checkpoint 反向成为权威来源。
     该类还提供了方法来创建新的 AgentRunState 实例、获取输出记录、获取输出值、获取当前会话修订版本、按槽位获取配置文件以及获取降级槽位 ID 列表等功能。
     """
 
@@ -173,7 +159,6 @@ class AgentRunState(BaseModel):
     error: Optional[RunError] = None
 
     work: WorkState = Field(default_factory=WorkState)
-    usage: UsageState = Field(default_factory=UsageState)
     recovery: RecoveryState = Field(default_factory=RecoveryState)
 
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

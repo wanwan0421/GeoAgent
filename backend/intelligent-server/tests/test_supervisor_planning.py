@@ -77,6 +77,44 @@ class SupervisorPlanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["latest_user_query"], "推荐径流模型")
         self.assertEqual(state["Task_spec"], {"Domain": "水文"})
 
+    def test_explicit_model_selection_skips_task_required_field_validation(self):
+        state = supervisor._planning_state(
+            {
+                "_id": "run-1",
+                "user_id": "user-1",
+                "snapshots": {"input": {"query": "我要使用UrbanVCA模型"}},
+            },
+            stage="task-spec",
+            attempt=1,
+            task_spec={
+                "Domain": "",
+                "Target_object": "",
+                "Spatial_scope": "",
+                "Temporal_scope": "",
+                "Resolution_requirements": "",
+            },
+        )
+
+        supervisor._validate_task_spec_before_model_selection(state)
+
+    def test_task_validation_error_is_user_friendly(self):
+        state = supervisor._planning_state(
+            {
+                "_id": "run-1",
+                "user_id": "user-1",
+                "snapshots": {"input": {"query": "帮我推荐模型"}},
+            },
+            stage="task-spec",
+            attempt=1,
+            task_spec={},
+        )
+
+        with self.assertRaises(supervisor.StageExecutionError) as raised:
+            supervisor._validate_task_spec_before_model_selection(state)
+
+        self.assertEqual(str(raised.exception), "请补充任务目标，例如要处理的对象、区域或时间范围。")
+        self.assertNotIn("Domain", raised.exception.issues[0]["message"])
+
     async def test_each_validated_gate_is_published_with_the_next_revision(self):
         repo = FakeRepository()
         published = []
